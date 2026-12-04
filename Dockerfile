@@ -13,7 +13,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags 
 # restic is built from source (pinned tag, verified via the checksum database) rather than taken from apk:
 # the package is linked against musl, and a postgres mover runs inside the user's postgres image with only
 # these binaries copied in via `heirloom install` — it has to be a static binary to run there.
-RUN cd /tmp && GOPATH=/restic GOOS=$TARGETOS GOARCH=$TARGETARCH CGO_ENABLED=0 go install github.com/restic/restic/cmd/restic@v0.18.1 && test -f /restic/bin/restic || mv /restic/bin/${TARGETOS}_${TARGETARCH}/restic /restic/bin/restic
+RUN cd /tmp && GOPATH=/restic GOOS=$TARGETOS GOARCH=$TARGETARCH CGO_ENABLED=0 go install github.com/restic/restic/cmd/restic@v0.20.0 && test -f /restic/bin/restic || mv /restic/bin/${TARGETOS}_${TARGETARCH}/restic /restic/bin/restic
 
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 # sqlite is what the sqlite movers shell out to; restic stores every backup as a repository and is copied

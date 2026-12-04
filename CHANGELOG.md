@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The API is `v1`: changes follow semver, and breaking
 API changes only come with a new major version.
 
+## [1.3.1] - 2026-12-04
+
+### Changed
+- Bundled restic 0.18.1 -> 0.20.0. The restic binary that `heirloom install` copies into mover containers
+  embedded `google.golang.org/grpc v1.74.2` and was reported CRITICAL (CVE-2026-33186, fixed in grpc 1.79.3)
+  in every namespace heirloom backs up - it dominated the cluster's vulnerability reports. restic 0.20.0 builds
+  with grpc 1.85.0. The runner's restic flag set (`--insecure-no-password`, `--repo`, `--json`, `--host`,
+  `--exclude`/`--include`, `--prune`, `--cache-dir`/`--no-cache`) is unchanged in 0.20, and the Dockerfile's
+  build-time probe still runs `init --insecure-no-password` with the new binary.
+
 ## [1.3.0] - 2026-11-26
 
 ### Added
