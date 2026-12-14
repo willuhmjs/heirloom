@@ -1,38 +1,36 @@
 # RBAC used by the controller
 
-Cluster-scoped (ClusterRole):
+Cluster-scoped (`ClusterRole`):
 
 | apiGroup | resources | verbs |
 |---|---|---|
 | heirloom.io | backupstores | get, list, watch |
 | heirloom.io | backuppolicies, restores | get, list, watch |
-| heirloom.io | backuppolicies/status, restores/status | get, update |
+| heirloom.io | backuppolicies/status, restores/status, backupstores/status | get, update |
 | heirloom.io | restores | update (the `heirloom.io/restore` finalizer) |
-| heirloom.io | backuppolicies/finalizers, restores/finalizers | update (blockOwnerDeletion on owned Jobs) |
-| (core) | persistentvolumeclaims | get (uncached: a restore checks its claim exists before stopping anything) |
-| apps | deployments, statefulsets | get, patch |
-| (core) | pods | get, list, watch |
-| (core) | events | create, patch (health changes and restore phases) |
+| heirloom.io | backuppolicies/finalizers, restores/finalizers | update (blockOwnerDeletion on owned objects) |
+| (core) | persistentvolumeclaims | get, create, patch (restore claim check + per-namespace store claim) |
+| (core) | persistentvolumes | get, list, create, delete (static PVs for NFS `mountOptions` and SMB stores) |
+| (core) | serviceaccounts | get, create, patch (`heirloom-executor` for `command` policies) |
+| (core) | pods | get, list, watch (mover pods + scaled-down workload pods) |
+| (core) | pods/exec | create (required by RBAC escalation checks to grant `pods/exec` to `heirloom-executor`) |
+| (core) | secrets | create (per-policy derived encryption keys; never get/list/update cluster-wide) |
+| (core), events.k8s.io | events | create, patch (health transitions and restore phases) |
+| rbac.authorization.k8s.io | roles, rolebindings | get, create, patch (`heirloom-executor` Role/RoleBinding) |
+| autoscaling | horizontalpodautoscalers | get, list, update, patch (quiesce HPAs during restores) |
+| authentication.k8s.io | tokenreviews | create (authenticated metrics) |
+| authorization.k8s.io | subjectaccessreviews | create (authorized metrics) |
+| batch | jobs | get, list, watch, create, delete (mover Jobs and history pruning) |
+| apps | deployments, statefulsets | get, patch (restore scale-down/scale-up) |
 
-Pods: cached list/watch of mover pods (label `heirloom.io/policy`), and uncached `list` of the pods of
-workloads being scaled down by a Restore (any pod in the Restore's namespace).
+Namespaced (`Role` in the manager's own namespace):
 
-Workloads are read uncached with `get` and changed with a merge `patch` (replicas and annotations
-`kustomize.toolkit.fluxcd.io/reconcile`, `heirloom.io/restore`). No watch/list on Deployments or StatefulSets.
+- `coordination.k8s.io` `leases`: `get, list, watch, create, update, patch, delete` (leader election)
+- `(core), events.k8s.io` `events`: `create, patch`
+- `(core)` `secrets`: `get` (read the master encryption password Secret in the operator's namespace only)
 
-In every namespace that holds BackupPolicies/Restores (Role or the ClusterRole above bound cluster-wide):
+Mover pods:
 
-| apiGroup | resources | verbs |
-|---|---|---|
-| batch | jobs | get, list, watch, create, delete |
-
-The controller creates every Job itself: scheduled backup and verify runs (`bs-<policy>-run-<slot>`,
-`bs-<policy>-verify-<slot>`), manual runs and restore Jobs. It deletes only finished backup and verify Jobs
-beyond the history limit (3 succeeded, 3 failed per role); the rest are removed by garbage collection when the
-policy or restore is deleted (ownerReferences). There are no CronJobs.
-Because Jobs and Pods are watched cluster-wide, the chart grants them via ClusterRole.
-
-Leader election (when `--leader-elect`): `coordination.k8s.io` `leases` get/create/update in the manager namespace,
-and `events` create/patch.
-
-The mover pods run with the namespace's default ServiceAccount and need no API access.
+- Non-`command` movers run with no ServiceAccount token (`automountServiceAccountToken: false`).
+- `command` backup movers run as the namespace-local `heirloom-executor` ServiceAccount, whose `Role` grants only
+  `pods` (`get`, `list`) and `pods/exec` (`create`) in that namespace.

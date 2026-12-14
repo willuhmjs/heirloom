@@ -46,12 +46,6 @@ type moverPod struct {
 // even for pure read commands, so a read-only mount makes `restic snapshots` retry a lock Save
 // forever. The isolation boundary is a mover only ever mounting its own policy folder of the export.
 
-// needsScratch: every mover run mounts the scratch volume. The runner points restic's chunk cache
-// (--cache-dir) at it so a large cache never lands on the node's root disk; restores and verifies of
-// sqlite/postgres payloads are materialized through it, and the throwaway postgres for verify.sql
-// lives there. pod.scratchStorageClassName sizes it.
-func (m moverPod) needsScratch() bool { return true }
-
 func (m moverPod) readOnlySource() bool {
 	return m.spec.Source.Type == v1.SourceFiles && m.mode != jobcfg.ModeRestore
 }
@@ -174,9 +168,7 @@ func (m moverPod) moverContainer(encodedConfig string) corev1.Container {
 	if m.claim() != "" {
 		mounts = append(mounts, corev1.VolumeMount{Name: volSource, MountPath: jobcfg.SourceMount, ReadOnly: m.readOnlySource()})
 	}
-	if m.needsScratch() {
-		mounts = append(mounts, corev1.VolumeMount{Name: volScratch, MountPath: jobcfg.ScratchMount})
-	}
+	mounts = append(mounts, corev1.VolumeMount{Name: volScratch, MountPath: jobcfg.ScratchMount})
 	return corev1.Container{
 		Name:    jobcfg.ContainerMover,
 		Image:   m.moverImage(),
@@ -240,9 +232,7 @@ func (m moverPod) volumes() []corev1.Volume {
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: c, ReadOnly: m.readOnlySource()},
 		}})
 	}
-	if m.needsScratch() {
-		vols = append(vols, corev1.Volume{Name: volScratch, VolumeSource: m.scratchSource()})
-	}
+	vols = append(vols, corev1.Volume{Name: volScratch, VolumeSource: m.scratchSource()})
 	return vols
 }
 
@@ -332,17 +322,35 @@ func validateSource(s v1.Source) error {
 		if s.Files.PVC == "" {
 			return fmt.Errorf("source.files.pvc is required")
 		}
+		if sub := s.Files.SubPath; sub != "" && sub != "." && sub != "/" {
+			if _, err := jobcfg.CleanRel(sub); err != nil {
+				return fmt.Errorf("source.files.subPath: %w", err)
+			}
+		}
 	case v1.SourceSQLite:
 		if s.SQLite.PVC == "" || len(s.SQLite.Paths) == 0 {
 			return fmt.Errorf("source.sqlite.pvc and source.sqlite.paths are required")
+		}
+		for _, p := range s.SQLite.Paths {
+			if _, err := jobcfg.CleanRel(p); err != nil {
+				return fmt.Errorf("source.sqlite.paths: %w", err)
+			}
 		}
 	case v1.SourcePostgres:
 		if s.Postgres.Image == "" || s.Postgres.Host == "" {
 			return fmt.Errorf("source.postgres.image and source.postgres.host are required")
 		}
+		for _, db := range s.Postgres.Databases {
+			if err := jobcfg.ValidDBName(db); err != nil {
+				return fmt.Errorf("source.postgres.databases: %w", err)
+			}
+		}
 	case v1.SourceCommand:
 		if s.Command.File == "" || len(s.Command.Command) == 0 || len(s.Command.PodSelector) == 0 {
 			return fmt.Errorf("source.command.podSelector, source.command.command and source.command.file are required")
+		}
+		if err := jobcfg.ValidCommandFile(s.Command.File); err != nil {
+			return fmt.Errorf("source.command.file: %w", err)
 		}
 	}
 	return nil

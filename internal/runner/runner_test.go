@@ -34,7 +34,7 @@ func write(t *testing.T, path, content string) {
 }
 
 func TestCleanRel(t *testing.T) {
-	for _, bad := range []string{"", ".", "..", "../x", "a/../../x", "/../x", "a/.."} {
+	for _, bad := range []string{"", ".", "./", "//.", "..", "../x", "a/../../x", "/../x", "a/..", "a\nb", "a\rb", "a\x00b"} {
 		if _, err := cleanRel(bad); err == nil {
 			t.Errorf("cleanRel(%q) should fail", bad)
 		}
@@ -42,6 +42,43 @@ func TestCleanRel(t *testing.T) {
 	got, err := cleanRel("/a//b/./c")
 	if err != nil || got != "a/b/c" {
 		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+func TestFilteredEnvStripsSecrets(t *testing.T) {
+	t.Setenv(jobcfg.EnvConfig, "{}")
+	t.Setenv(jobcfg.EnvRepoPassword, "super-secret")
+	t.Setenv("PGPASSWORD", "db-secret")
+	t.Setenv("KEEP_ME", "yes")
+	env := filteredEnv(jobcfg.EnvConfig, jobcfg.EnvRepoPassword, "PGPASSWORD")
+	joined := strings.Join(env, "\n")
+	for _, secret := range []string{"super-secret", "db-secret", jobcfg.EnvConfig + "="} {
+		if strings.Contains(joined, secret) {
+			t.Errorf("filteredEnv leaked %q", secret)
+		}
+	}
+	if !strings.Contains(joined, "KEEP_ME=yes") {
+		t.Errorf("filteredEnv dropped KEEP_ME")
+	}
+}
+
+func TestCaptureSQLiteRejectsQuotesAndDirs(t *testing.T) {
+	r := testRunner(t, jobcfg.ModeBackup, v1.BackupPolicySpec{
+		Source: v1.Source{Type: v1.SourceSQLite, SQLite: &v1.SQLiteSource{PVC: "x", Paths: []string{"dir"}}},
+	})
+	mkdir(t, r.source, "dir")
+	stage, err := r.beginStaging()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.captureSQLite(t.Context(), stage); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("directory should be rejected as non-regular file, got: %v", err)
+	}
+
+	r.cfg.Spec.Source.SQLite.Paths = []string{"it's.db"}
+	write(t, filepath.Join(r.source, "it's.db"), "x")
+	if err := r.captureSQLite(t.Context(), stage); err == nil || !strings.Contains(err.Error(), "single quotes") {
+		t.Fatalf("single quote path should be rejected, got: %v", err)
 	}
 }
 

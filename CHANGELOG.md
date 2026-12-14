@@ -178,5 +178,6 @@ First release.
   served over TLS to authenticated callers.
 - Helm chart (repository on GitHub Pages and OCI), CRD admission validation, a scripted end-to-end test.
 
-[Unreleased]: https://github.com/willuhmjs/heirloom/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/willuhmjs/heirloom/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/willuhmjs/heirloom/releases/tag/v1.3.1
 [1.0.0]: https://github.com/willuhmjs/heirloom/releases/tag/v1.0.0

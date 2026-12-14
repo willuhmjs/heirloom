@@ -162,9 +162,13 @@ func TestRestoreHappyPath(t *testing.T) {
 	if err := c.Update(context.Background(), d); err != nil {
 		t.Fatal(err)
 	}
+	// Deleting an already-succeeded Restore must not override a later manual scale-down.
+	if err := c.Delete(context.Background(), rs); err != nil {
+		t.Fatal(err)
+	}
 	reconcileKey(t, r, "apps", "r1")
 	if *getDeployment(t, c).Spec.Replicas != 0 {
-		t.Error("finished restore must not scale again")
+		t.Error("deleting a succeeded restore must not scale a manually stopped workload back up")
 	}
 }
 
@@ -311,7 +315,9 @@ func TestRestoreRejectsBadInputsBeforeScalingDown(t *testing.T) {
 	cases := map[string]func(*v1.Restore){
 		"from":        func(r *v1.Restore) { r.Spec.From = "2026-11-22" },
 		"path":        func(r *v1.Restore) { r.Spec.Paths = []string{"a/../../etc"} },
+		"dot path":    func(r *v1.Restore) { r.Spec.Paths = []string{"./"} },
 		"database":    func(r *v1.Restore) { r.Spec.Databases = []string{"a/b"} },
+		"globals db":  func(r *v1.Restore) { r.Spec.Databases = []string{"globals"} },
 		"pvc":         func(r *v1.Restore) { r.Spec.TargetPVC = "does-not-exist" },
 		"name length": func(r *v1.Restore) { r.Name = strings.Repeat("x", maxRestoreNameLen+1) },
 	}

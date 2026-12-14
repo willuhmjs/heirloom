@@ -11,7 +11,7 @@ For the overview and a five-minute start, see the [README](../README.md). Restor
         |                              |  nfs: server + path
         v                              v
   +-----------+  creates a Job per due run, itself         +------------------+
-  | heirloom | -----------------------------------------> | mover Job pod    |
+  | heirloom  | -----------------------------------------> | mover Job pod    |
   | manager   |   (own scheduler: cron slots, no CronJob)  |  /source  PVC    |
   +-----------+                                            |  /store   NFS    |
         ^                                                  |  /scratch          |
@@ -41,10 +41,10 @@ mount, so one mover never sees another's backups) plus a scratch volume, and run
 (`heirloom run`), which is copied in by an init container so database images (for example `postgres:16`)
 can be used unchanged. The runner image ships `restic`, which the Dockerfile probes at build time.
 
-Backups are restic repositories, exclusively: each policy's backups are one restic repository at
-`<store>/<namespace>/<policy>/restic/` on the export, plain local backend — no rest-server, no object
-storage, no extra service, nothing listening on a port. Repositories are unencrypted and passwordless
-(`--insecure-no-password`) by design; the NFS export's ACL is the security boundary (see Security).
+Backups are stored as restic repositories (`<store>/<namespace>/<policy>/restic/`) using restic's local backend —
+no rest-server, object storage, or listening daemon. By default, repositories are passwordless
+(`--insecure-no-password`), making the share ACL the security boundary; set `spec.encryption` on the `BackupStore`
+to encrypt them with per-policy derived keys (see [Encryption](#encryption)).
 
 Source types:
 
@@ -71,14 +71,13 @@ Source types:
                                       swept at the start of the next run
 ```
 
-The repository layout is restic's internal format: treat `data/`, `index/`, `keys/`, `snapshots/` and
+The repository layout is restic's internal format: treat `data/`, `index/`, `keys/`, `snapshots/`, and
 `config` as read-only to humans, and expect the policy folder's size to be dominated by `data/`.
 
-Benefit, stated plainly: content-addressed dedup with pack storage. A changed file costs only its changed
-chunks, and sqlite copies and pg_dump dumps dedup across runs, so hourly retention of a large changing
-volume stays affordable. Cost, equally plainly: the store folder is not browsable. Recovery of individual
-files uses the restic binary (`snapshots`, `ls`, `dump`, `restore`, always with `--insecure-no-password
--r <ns>/<policy>/restic`).
+Content-addressed deduplication ensures changed files cost only their changed chunks, and SQLite copies and
+`pg_dump` dumps deduplicate across runs as well. In exchange, the store directory is not directly browsable:
+recovering individual files uses `restic` (`snapshots`, `ls`, `dump`, `restore`) with `--insecure-no-password` or
+`RESTIC_PASSWORD` when encryption is enabled.
 
 ### Upgrading from the old plain-snapshot layout
 
@@ -187,21 +186,16 @@ not passed. Defaults hourly 24, daily 30, weekly 12, monthly 24; a policy overri
 the newest snapshot is always kept. Retention applies per policy repository only: a run never opens another
 policy's folder.
 
-Tradeoffs, stated plainly:
+Operational notes:
 
-- Dedup is the model: content-addressed packs mean unchanged files cost no extra space, a changed file
-  costs only its changed chunks, and sqlite copies and pg_dump dumps dedup across runs too. Retention
-  counts can therefore be generous even for large, churning sources.
-- The store folder is not browsable. Individual files come back with the restic binary, not with `ls` and
-  `cp` on the NAS (see Restore).
+- Content-addressed packs mean unchanged files cost no extra space, changed files cost only their changed chunks,
+  and SQLite copies and `pg_dump` dumps deduplicate across runs.
+- The store folder is not browsable; individual files are recovered with `restic` rather than `ls`/`cp` on the NAS.
 - Restic checksums every pack. With `verify.schedule` set, each run reads a rotating tenth of the pack data
-  (`restic check --read-data-subset=N/10`, N rotating by ISO week), so every byte in the repository has
-  been read and verified within ten weeks. Without verify, only structural `restic check` runs happen.
-  Bit rot detected is not a second copy: keep a copy of the NAS offsite anyway (Hyper Backup, rclone, a
-  second NAS).
-- A run publishes its snapshot only at the end, so a failed or killed run leaves no snapshot. Its staged
-  `.staging` tree is swept at the start of the next run, and packs it had already uploaded are
-  unreferenced and removed by the next `forget --prune`.
+  (`restic check --read-data-subset=N/10`, N rotating by ISO week), reading every byte within ten weeks.
+  Verification checks integrity on the existing share — keep an offsite copy of the NAS separately.
+- Snapshots are committed only at the end of a run, so a failed or killed run leaves no snapshot. Any `.staging`
+  tree is swept at the start of the next run, and unreferenced packs are reclaimed by the next `forget --prune`.
 
 ## Verify
 
@@ -228,7 +222,7 @@ have never restored is a guess.
 
 By hand: use the restic binary. Mount the export on any machine that can reach the NAS, or `kubectl exec`
 into a mover pod (the runner image ships `restic`, which the Dockerfile probes at build time), and address
-the repository directly — always with `--insecure-no-password`:
+the repository directly — using `--insecure-no-password`, or `RESTIC_PASSWORD` when `spec.encryption` is set:
 
 ```sh
 restic -r gitea/gitea-data/restic --insecure-no-password snapshots
@@ -374,10 +368,11 @@ ServiceMonitor that uses Prometheus's ServiceAccount token. For a closed network
 
 ## Security
 
-- Backups are plaintext and the restic repositories are unencrypted and passwordless
-  (`--insecure-no-password`) by design: there is no key to guard, because the NAS share ACL *is* the
-  security boundary. Anyone who can read the export can read every secret in every backed-up volume and
-  dump.
+- **Encryption and storage boundary:** Repositories are passwordless (`--insecure-no-password`) unless
+  `spec.encryption` is configured on the `BackupStore`. Without encryption, the NAS share ACL is the security
+  boundary and anyone who can read the export can read backed-up volumes and dumps. With `spec.encryption`,
+  the operator derives a per-policy repository key (`HMAC-SHA256`) from a master password stored in the
+  operator's namespace.
 - Trust model: whoever can create `BackupPolicy` or `Restore` in a namespace is trusted like a namespace
   admin of *that* namespace. They can back up or restore into any PVC there, pass any Secret key of that
   namespace to a pod, run a postgres image of their choosing, and scale that namespace's workloads. Grant
@@ -413,8 +408,8 @@ ServiceMonitor that uses Prometheus's ServiceAccount token. For a closed network
 
 - One store (NFS or SMB) per policy. Any namespace can reference any `BackupStore`; each policy still only ever sees
   its own `<namespace>/<policy>` directory, and a policy's run only ever opens its own repository.
-- The store is not browsable. Individual files come back with the restic binary (`restic -r <ns>/<policy>/restic
-  --insecure-no-password dump/restore`), not with `ls` and `cp` on the NAS.
+- The store is not browsable. Individual files are recovered with the restic binary (`restic -r <ns>/<policy>/restic
+  dump/restore`, with `--insecure-no-password` or `RESTIC_PASSWORD`), not with `ls` and `cp` on the NAS.
 - **A run must fit in `activeDeadlineSeconds` (default one hour).** A killed run publishes no snapshot, and
   the next run reads the whole source again; raise the deadline for a first backup of a large volume.
   Database sources are dumps and have no partial state; make sure the deadline covers one dump.
@@ -439,8 +434,9 @@ ServiceMonitor that uses Prometheus's ServiceAccount token. For a closed network
 - The `subPath` mount makes kubelet create `<namespace>/<policy>` on the export the first time, as root, so
   the export needs `no_root_squash` (already required for ownership). A verify or restore for a policy that
   has never run a backup fails cleanly: its restic repository does not exist yet.
-- CRDs in `charts/heirloom/crds` install on first `helm install` only. On upgrade, run
-  `kubectl apply -f charts/heirloom/crds/`.
+- CRDs in `charts/heirloom/crds` are installed by Helm on first install only. By default `crdHooks.enabled=true`
+  applies the image-embedded CRDs automatically on every `helm upgrade`. If you set `crdHooks.enabled=false`,
+  apply `charts/heirloom/crds/` with `kubectl apply --server-side --force-conflicts` before upgrading.
 - Block-level or application-consistent snapshots of arbitrary workloads are out of scope. Files are
   copied live; use a database source type for databases.
 

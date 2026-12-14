@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -18,6 +19,8 @@ import (
 	clientsetscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+
+	"github.com/willuhmjs/heirloom/internal/jobcfg"
 )
 
 // captureCommand runs the policy's command in a running app pod and streams its stdout, gzipped, to
@@ -28,6 +31,9 @@ func (r *runner) captureCommand(ctx context.Context, stage string) error {
 	cs := r.cfg.Spec.Source.Command
 	if cs == nil {
 		return fmt.Errorf("source.command is not set")
+	}
+	if err := jobcfg.ValidCommandFile(cs.File); err != nil {
+		return err
 	}
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
@@ -137,20 +143,9 @@ func pickExecPod(ctx context.Context, cs kubernetes.Interface, namespace string,
 			names[i] = ready[i].Name
 		}
 		return ready[0].Name, fmt.Errorf("selector %v matches %d running pods (%s): the command must run in exactly one; narrow podSelector",
-			selector, len(ready), joinNames(names))
+			selector, len(ready), strings.Join(names, ", "))
 	}
 	return ready[0].Name, nil
-}
-
-func joinNames(names []string) string {
-	out := ""
-	for i, n := range names {
-		if i > 0 {
-			out += ", "
-		}
-		out += n
-	}
-	return out
 }
 
 func podReady(p corev1.Pod) bool {

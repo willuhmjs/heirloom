@@ -15,8 +15,7 @@ import (
 // stagingDirName is the transient folder in the policy's store directory where sqlite copies and
 // postgres dumps wait for the commit into the restic repository. It lives on the store, not on pod
 // scratch, because a dump set is sized by the databases and the store is the volume guaranteed to
-// have room. Like the .incomplete- directories it replaces, it never needs to survive a run: the
-// next backup sweeps a stale one before staging.
+// have room. The next backup sweeps a stale one before staging.
 const stagingDirName = ".staging"
 
 // backup commits one snapshot to the policy's restic repository: files sources are read in place
@@ -190,13 +189,25 @@ func (r *runner) captureSQLite(ctx context.Context, stage string) error {
 		if err != nil {
 			return err
 		}
+		info, err := os.Stat(srcDB)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", rel, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", rel)
+		}
 		dst := filepath.Join(root, rel)
+		// sqlite3's dot-command parser splits on single quotes without unescaping ''; reject them rather
+		// than mis-parsing the destination path.
+		if strings.Contains(dst, "'") {
+			return fmt.Errorf("path %q must not contain single quotes", rel)
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
 		r.logf("sqlite backup %s", rel)
-		q := ".backup '" + strings.ReplaceAll(dst, "'", "''") + "'"
-		if _, _, err := run(ctx, proc{env: os.Environ()}, "sqlite3", srcDB, q); err != nil {
+		sqliteEnv := filteredEnv(jobcfg.EnvConfig, jobcfg.EnvRepoPassword, "PGPASSWORD")
+		if _, _, err := run(ctx, proc{env: sqliteEnv}, "sqlite3", srcDB, ".backup '"+dst+"'"); err != nil {
 			return fmt.Errorf("backup %s: %w", rel, err)
 		}
 		if err := sqliteCheck(ctx, dst); err != nil {
@@ -216,7 +227,8 @@ func (r *runner) captureSQLite(ctx context.Context, stage string) error {
 // outright where the tree is mounted read-only). Copies are never modified once written.
 func sqliteCheck(ctx context.Context, path string) error {
 	uri := (&url.URL{Scheme: "file", Path: path, RawQuery: "immutable=1"}).String()
-	out, _, err := run(ctx, proc{env: os.Environ()}, "sqlite3", uri, "PRAGMA integrity_check")
+	sqliteEnv := filteredEnv(jobcfg.EnvConfig, jobcfg.EnvRepoPassword, "PGPASSWORD")
+	out, _, err := run(ctx, proc{env: sqliteEnv}, "sqlite3", uri, "PRAGMA integrity_check")
 	if err != nil {
 		return err
 	}

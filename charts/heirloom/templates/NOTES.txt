@@ -1,7 +1,9 @@
 heirloom {{ .Chart.AppVersion }} installed in namespace {{ .Release.Namespace }}.
+{{- if not .Values.crdHooks.enabled }}
 
-CRDs in crds/ are installed only on first install. After upgrading to a version with API
-changes, apply them by hand:  kubectl apply -f charts/heirloom/crds/
+CRD hooks are disabled. Apply CRD updates manually before upgrading:
+  kubectl apply --server-side --force-conflicts -f charts/heirloom/crds/
+{{- end }}
 
 {{- if .Values.store.create }}
 

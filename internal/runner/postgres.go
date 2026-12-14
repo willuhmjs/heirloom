@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/willuhmjs/heirloom/internal/jobcfg"
 )
 
 const globalsFile = "globals.sql.gz"
@@ -25,7 +27,8 @@ func (r *runner) pgEnv() []string {
 	if port == 0 {
 		port = 5432
 	}
-	return append(os.Environ(), "PGHOST="+pg.Host, "PGPORT="+strconv.Itoa(int(port)), "PGUSER="+user, "PGCONNECT_TIMEOUT=30")
+	return append(filteredEnv(jobcfg.EnvConfig, jobcfg.EnvRepoPassword),
+		"PGHOST="+pg.Host, "PGPORT="+strconv.Itoa(int(port)), "PGUSER="+user, "PGCONNECT_TIMEOUT=30")
 }
 
 // capturePostgres writes the per-database dumps and the globals dump under stage/postgres, the
@@ -81,14 +84,7 @@ func (r *runner) capturePostgres(ctx context.Context, stage string) error {
 }
 
 func validDBName(db string) error {
-	if db == "" || db == "." || db == ".." || strings.ContainsAny(db, "/\x00") {
-		return fmt.Errorf("invalid database name %q", db)
-	}
-	// globals.sql.gz holds the roles; a database of that name would be silently overwritten by it.
-	if db == strings.TrimSuffix(globalsFile, ".sql.gz") {
-		return fmt.Errorf("a database named %q cannot be backed up: its dump would collide with the roles dump; exclude or rename it", db)
-	}
-	return nil
+	return jobcfg.ValidDBName(db)
 }
 
 // dumpGzip streams a command's stdout through gzip into path (mode 0600) and fsyncs it.

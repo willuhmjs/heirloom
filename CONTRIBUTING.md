@@ -1,15 +1,15 @@
 # Contributing
 
-Thanks for looking. heirloom is small on purpose; the fastest way to a merged change is a focused one.
+Contributions are welcome. Keep changes focused and well tested.
 
 ## Ground rules
 
-- **Plain files are the product.** A change that makes snapshots depend on a tool to read (a repository format,
-  encryption, an index you need) is out of scope. Anything that keeps restore-by-copying working is welcome.
-- **Safety beats features.** The code deletes snapshots and scales workloads. Prefer refusing and saying why over
-  guessing. Every guard has a test that fails without it.
-- **Say what you did not test.** If your change touches NFS behaviour, a particular NAS or a database version,
-  tell us which one you ran it against.
+- **Recovery stays independent of the operator.** Snapshots are standard restic repositories so users can always
+  recover directly with the `restic` binary, even without heirloom running.
+- **Safety beats features.** The controller deletes old snapshots and scales workloads. Prefer explicit validation
+  and clear error messages over guessing, and include tests for safety guards.
+- **Document what you tested.** If a change touches NFS/SMB behavior, a specific NAS, or a database version, note
+  what environment you tested against.
 
 ## Setup
 
@@ -18,29 +18,23 @@ go version        # see go.mod for the minimum
 make build test lint
 ```
 
-`make manifests` regenerates the CRDs from `api/v1`. CI fails if the committed CRDs differ, so commit them.
-The Helm chart ships its own copy of the CRDs, and `make manifests` keeps the two in sync.
+`make manifests` regenerates the CRDs from `api/v1` and syncs them into `charts/heirloom/crds/` and
+`internal/crds/manifests/`. CI fails if generated files are out of date.
 
 ## Tests
 
-- `go test ./...` runs the unit tests. Retention, the runner and the controllers each have them; the runner tests
-  call real `rsync` and `sqlite3` and skip when those are missing. Some tests need root (file ownership) and skip
-  otherwise; run them in a Linux container if you can.
-- `scripts/e2e.sh` builds a kind cluster and a real NFS server and exercises the whole thing. It needs Docker,
-  kind, kubectl and Helm, and uses its own private kubeconfig. `KEEP=1 scripts/e2e.sh` leaves the cluster running.
+- `go test ./...` runs unit and integration tests. The runner tests invoke `restic` and `sqlite3` when installed and
+  skip if missing; ownership tests require root and skip otherwise.
+- `scripts/e2e.sh` provisions a `kind` cluster and NFS server to test the full workflow (requires Docker, `kind`,
+  `kubectl`, and `helm`). Pass `KEEP=1` to leave the cluster running for inspection.
 
 ## Pull requests
 
-- One change per PR, with the reason in the description. A bug fix includes the test that reproduces it.
-- Update [`docs/REFERENCE.md`](docs/REFERENCE.md) and the README when behaviour changes, and
-  [`CHANGELOG.md`](CHANGELOG.md) for anything a user would notice.
-- API changes: keep them additive while the API is `v1`, and note them in
-  [`docs/UPGRADING.md`](docs/UPGRADING.md).
-
-## Releases
-
-Maintainers: see [`docs/RELEASING.md`](docs/RELEASING.md).
+- Keep one logical change per PR, and include a regression test for bug fixes.
+- Update [`docs/REFERENCE.md`](docs/REFERENCE.md) and [`README.md`](README.md) when behavior changes, and
+  [`CHANGELOG.md`](CHANGELOG.md) for user-visible changes.
+- Keep `heirloom.io/v1` API changes additive and document upgrade notes in [`docs/UPGRADING.md`](docs/UPGRADING.md).
 
 ## Reporting security issues
 
-Privately, see [SECURITY.md](SECURITY.md).
+Please report vulnerabilities privately; see [SECURITY.md](SECURITY.md).

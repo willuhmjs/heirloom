@@ -12,7 +12,7 @@
 //	  /store    ONLY this policy's directory of the NFS export (volumeMount subPath <namespace>/<policy>), so a
 //	            mover can never see another namespace's backups (writable: restic writes repository locks)
 //	  /source   the PVC, files/sqlite only (read-only for files backup, read-write for sqlite and restore)
-//	  /scratch  emptyDir or generic ephemeral volume, verify only
+//	  /scratch  emptyDir or generic ephemeral volume (restic cache, restore/verify staging, scratch postgres)
 //
 // The runner runs as root (needed to preserve ownership and to chown scratch for postgres).
 package jobcfg
@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	v1 "github.com/willuhmjs/heirloom/api/v1"
@@ -122,3 +124,43 @@ type Result struct {
 }
 
 const TerminationLog = "/dev/termination-log"
+
+// CleanRel validates a user-supplied path relative to a volume or snapshot root and rejects traversal or control chars.
+func CleanRel(p string) (string, error) {
+	if strings.ContainsAny(p, "\x00\r\n") {
+		return "", fmt.Errorf("path %q contains invalid control characters", p)
+	}
+	p = strings.TrimLeft(p, "/")
+	if p == "" {
+		return "", fmt.Errorf("empty path")
+	}
+	for _, part := range strings.Split(p, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("path %q must not contain '..'", p)
+		}
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("empty path")
+	}
+	return cleaned, nil
+}
+
+// ValidDBName validates a PostgreSQL database name used as a dump filename stem.
+func ValidDBName(db string) error {
+	if db == "" || db == "." || db == ".." || strings.ContainsAny(db, "/\\\x00\r\n") {
+		return fmt.Errorf("invalid database name %q", db)
+	}
+	if db == "globals" {
+		return fmt.Errorf("a database named %q cannot be backed up: its dump would collide with the roles dump; exclude or rename it", db)
+	}
+	return nil
+}
+
+// ValidCommandFile validates the filename inside command/ for a command source dump.
+func ValidCommandFile(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00\r\n") {
+		return fmt.Errorf("invalid command output file %q", name)
+	}
+	return nil
+}

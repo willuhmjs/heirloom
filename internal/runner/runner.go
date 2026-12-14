@@ -184,20 +184,31 @@ func redact(s string) string {
 	return strings.Join(kept, "\n")
 }
 
+// filteredEnv returns os.Environ() with the named variables omitted so child processes that do not
+// need repository keys or database passwords never inherit them.
+func filteredEnv(drop ...string) []string {
+	out := make([]string, 0, len(os.Environ()))
+	for _, e := range os.Environ() {
+		k, _, _ := strings.Cut(e, "=")
+		skip := false
+		for _, d := range drop {
+			if k == d {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // ---- paths and snapshots ----
 
 // cleanRel validates a user-supplied path relative to a volume/snapshot root and rejects traversal.
 func cleanRel(p string) (string, error) {
-	p = strings.TrimLeft(p, "/")
-	if p == "" || p == "." {
-		return "", fmt.Errorf("empty path")
-	}
-	for _, part := range strings.Split(p, "/") {
-		if part == ".." {
-			return "", fmt.Errorf("path %q must not contain '..'", p)
-		}
-	}
-	return filepath.Clean(p), nil
+	return jobcfg.CleanRel(p)
 }
 
 // resolveWithin joins a cleaned relative path onto root, follows every symlink on the way, and fails if the

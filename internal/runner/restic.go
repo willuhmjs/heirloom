@@ -18,14 +18,10 @@ import (
 	"github.com/willuhmjs/heirloom/internal/snapshot"
 )
 
-// Backups live in a restic repository at <store>/<policy>/restic: content-addressed, deduplicated
-// pack files instead of browsable folders, so a changed large file costs its changed chunks rather
-// than a whole new copy. The tradeoff, stated plainly: the store folder is no longer browsable;
-// getting data back needs restic.
+// Backups live in a restic repository at <store>/<policy>/restic.
 //
-// Every flag and JSON field used here was verified against restic 0.18.1, the version the runner image
-// builds in (the Dockerfile fails the build if it ever ships an older or broken one). Do not add a flag
-// without checking `restic <cmd> --help` against that version.
+// Flags and JSON fields target restic 0.20.0 (verified at image build time in Dockerfile).
+// Check `restic <cmd> --help` before adding new flags.
 
 const resticDirName = "restic"
 
@@ -206,7 +202,7 @@ func parseResticBackupSummary(out string) (*resticSummary, error) {
 func (r *runner) resticForgetPrune(ctx context.Context) (kept, pruned int, err error) {
 	ret := r.cfg.Retention
 	if ret.IsZero() {
-		ret = snapshot.Default // the same fallback the pre-restic prune() used
+		ret = snapshot.Default
 	}
 	args := []string{"forget", "--json"}
 	for _, kd := range []struct {
@@ -382,7 +378,14 @@ func (r *runner) resticSampleChecksums(ctx context.Context, id string, samples [
 		return err
 	}
 	for _, n := range samples {
-		restored := filepath.Join(stage, filepath.FromSlash(strings.TrimPrefix(n.Path, "/")))
+		rel, err := cleanRel(n.Path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", n.Path, err)
+		}
+		restored, err := resolveWithin(stage, rel)
+		if err != nil {
+			return fmt.Errorf("%s: %w", n.Path, err)
+		}
 		h, err := fileSHA256(restored)
 		if err != nil {
 			return fmt.Errorf("%s: %w", n.Path, err)

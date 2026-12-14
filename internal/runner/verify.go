@@ -149,7 +149,8 @@ func (r *runner) verifyPostgres(ctx context.Context, dir string) (err error) {
 			return fmt.Errorf("chown scratch: %w", err)
 		}
 	}
-	asPG := proc{env: append(os.Environ(), "HOME="+r.scratch), cred: cred}
+	baseEnv := filteredEnv(jobcfg.EnvConfig, jobcfg.EnvRepoPassword, "PGPASSWORD")
+	asPG := proc{env: append(baseEnv, "HOME="+r.scratch), cred: cred}
 	r.logf("initdb in %s", data)
 	if _, _, err := run(ctx, asPG, initdb, "-D", data, "-U", "postgres", "--auth=trust"); err != nil {
 		return err
@@ -179,7 +180,8 @@ func (r *runner) verifyPostgres(ctx context.Context, dir string) (err error) {
 		}
 	}()
 
-	env := append(os.Environ(), "PGHOST="+sock, "PGUSER=postgres", "PGPORT=5432")
+	env := append(filteredEnv(jobcfg.EnvConfig, jobcfg.EnvRepoPassword, "PGPASSWORD"),
+		"PGHOST="+sock, "PGUSER=postgres", "PGPORT=5432")
 	ready := false
 	for i := 0; i < 120 && !ready; i++ {
 		select {

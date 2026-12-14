@@ -149,19 +149,22 @@ func (r *RestoreReconciler) step(ctx context.Context, rs *v1.Restore) (ctrl.Resu
 	return ctrl.Result{}, nil
 }
 
-// finalize runs when a Restore is deleted: workloads it scaled down are put back before it goes away.
+// finalize runs when a Restore is deleted: workloads it scaled down are put back before it goes away,
+// unless the Restore already completed its scale-up phase.
 func (r *RestoreReconciler) finalize(ctx context.Context, rs *v1.Restore) error {
 	if !controllerutil.ContainsFinalizer(rs, finalizerName) {
 		return nil
 	}
-	for _, sc := range rs.Status.Scaled {
-		err := r.updateWorkload(ctx, rs.Namespace, sc.WorkloadRef, func(w workload) bool { return w.scaleUp(rs.Name, sc.Replicas) })
-		if err != nil {
+	if rs.Status.Phase != phaseSucceeded {
+		for _, sc := range rs.Status.Scaled {
+			err := r.updateWorkload(ctx, rs.Namespace, sc.WorkloadRef, func(w workload) bool { return w.scaleUp(rs.Name, sc.Replicas) })
+			if err != nil {
+				return err
+			}
+		}
+		if err := r.restoreHPAs(ctx, rs); err != nil {
 			return err
 		}
-	}
-	if err := r.restoreHPAs(ctx, rs); err != nil {
-		return err
 	}
 	controllerutil.RemoveFinalizer(rs, finalizerName)
 	return r.Update(ctx, rs)
@@ -182,7 +185,7 @@ func (r *RestoreReconciler) failBeforeRestore(rs *v1.Restore, msg string) {
 // It is for failures of the restore itself; the workloads stay down by default because the data may be half written.
 func (r *RestoreReconciler) fail(rs *v1.Restore, msg string) {
 	rs.Status.Message = msg
-	if rs.Spec.ScaleUpOnFailure && len(rs.Status.Scaled) > 0 {
+	if rs.Spec.ScaleUpOnFailure && (len(rs.Status.Scaled) > 0 || len(rs.Status.ScaledHPAs) > 0) {
 		rs.Status.Phase = phaseScalingUp
 		return
 	}
@@ -373,19 +376,13 @@ func validateRestoreInputs(rs *v1.Restore) error {
 		return fmt.Errorf("restore name is longer than %d characters", maxRestoreNameLen)
 	}
 	for _, path := range rs.Spec.Paths {
-		trimmed := strings.TrimLeft(path, "/")
-		if trimmed == "" {
-			return fmt.Errorf("paths contains an empty path")
-		}
-		for _, part := range strings.Split(trimmed, "/") {
-			if part == ".." {
-				return fmt.Errorf("path %q must not contain '..'", path)
-			}
+		if _, err := jobcfg.CleanRel(path); err != nil {
+			return err
 		}
 	}
 	for _, db := range rs.Spec.Databases {
-		if db == "" || strings.ContainsAny(db, "/\x00") {
-			return fmt.Errorf("invalid database name %q", db)
+		if err := jobcfg.ValidDBName(db); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -590,7 +587,7 @@ func (r *RestoreReconciler) running(ctx context.Context, rs *v1.Restore) error {
 	}
 	rs.Status.Snapshot = res.Snapshot
 	rs.Status.Message = ""
-	if len(rs.Status.Scaled) > 0 {
+	if len(rs.Status.Scaled) > 0 || len(rs.Status.ScaledHPAs) > 0 {
 		rs.Status.Phase = phaseScalingUp
 	} else {
 		r.finish(rs, phaseSucceeded)

@@ -7,7 +7,6 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <a href="https://github.com/willuhmjs/heirloom/releases"><img alt="Release" src="https://img.shields.io/github/v/release/willuhmjs/heirloom?include_prereleases&sort=semver"></a>
   <img alt="Kubernetes 1.29+" src="https://img.shields.io/badge/kubernetes-1.29%2B-326ce5">
-  <img alt="Status: stable" src="https://img.shields.io/badge/status-stable-green">
 </p>
 
 <p align="center">
@@ -20,46 +19,41 @@
 
 ---
 
-**heirloom** is a small Kubernetes operator that backs up your volumes and databases onto one NFS export as
-**restic repositories**. No backup server, no object store, nothing listening on a port — just a plain local restic
-repository per policy on your share. Because every run is **deduplicated**, a changed 10 GiB file costs its changed
-chunks (a few MiB), not a fresh 10 GiB copy; sqlite copies and postgres dumps dedup across runs too. History gets
-dramatically cheaper, so retention can stay generous.
+**heirloom** is a Kubernetes operator that backs up volumes and databases to an NFS export or SMB share as
+**restic repositories**. No backup server, no object store, nothing listening on a port — just one local restic
+repository per policy on your share. Because every run is deduplicated, a changed 10 GiB file costs only its
+changed chunks, and SQLite copies and Postgres dumps deduplicate across runs as well.
 
 ```text
-nas:/k8s-backup/gitea/gitea-data/restic/     <- a restic repository (plain local backend)
-nas:/k8s-backup/gitea/gitea-db/restic/       <- the same, for the database
+nas:/k8s-backup/gitea/gitea-data/restic/
+nas:/k8s-backup/gitea/gitea-db/restic/
 ```
 
-The repositories are unencrypted and passwordless (`restic --insecure-no-password`) on purpose: no password to lose
-on the worst day of the year. The NFS export's ACL remains the security boundary, same as before. Want them
-encrypted instead? Set `spec.encryption` on the store ([docs](docs/REFERENCE.md#encryption)); each policy gets its own
-derived password and you keep the master off the cluster.
+By default, repositories are passwordless (`restic --insecure-no-password`) so the share's ACL is the security
+boundary and there is no key to lose. For encrypted repositories, set `spec.encryption` on the `BackupStore`
+([reference](docs/REFERENCE.md#encryption)): each policy receives a derived password (`HMAC-SHA256`) while the
+master password stays in the operator's namespace.
 
-## Why you might want it
+## Features
 
-- **Deduplicated history.** Each run stores only the chunks that changed, so a year of hourly backups costs a
-  fraction of the bytes it used to. The policy's status reports the bytes actually *added* after dedup, so you can
-  watch it working.
-- **Databases done properly.** `pg_dump` and SQLite's online backup, not a hot copy of data files. The dump runs
-  inside *your own* Postgres image, so the client always matches the server version. Anything else with a CLI dump
-  tool (MySQL, MongoDB, Redis) fits the `command` source: it `exec`'s your command in the app's pod and keeps its
-  output, with pre/post hooks to take and release a lock.
-- **A backup you have never restored is a guess.** Set a `verify` schedule and heirloom restores the latest
-  snapshot into a scratch database and runs your SQL assertions. The result is on the policy:
-  `VERIFIED true`.
-- **Built for homelabs and small clusters.** One small controller, and the repository is a plain local restic repo
-  on your own export — no rest-server, no object storage, no service to run. Retention (hourly, daily, weekly,
-  monthly) is built in.
-- **Safe by default.** An empty or shrunken volume never overwrites a good history — a snapshot the guard rejects
-  is forgotten, so `latest` stays the last complete one. Restores validate everything
-  *before* stopping your app, wait for any backup in flight, pause autoscalers aimed at what they stop, and undo
-  themselves if you delete them halfway.
+- **Deduplicated history.** Each run stores only changed chunks, and policy status reports the bytes added after
+  deduplication.
+- **Application-consistent databases.** `pg_dump` runs inside your own Postgres image so client and server major
+  versions match. SQLite uses the online backup API plus `PRAGMA integrity_check`. Other databases (`mysqldump`,
+  `mongodump`, `redis-cli`) are supported through the `command` source with `preCommand`/`postCommand` quiesce hooks.
+- **Automated restore verification.** Configure `verify.schedule` to run `restic check`, a rotating pack read
+  (`--read-data-subset`), and source-level checks — checksum comparisons for files, `integrity_check` for SQLite,
+  or loading Postgres dumps into a scratch instance and running `verify.sql` assertions.
+- **Simple deployment.** One small controller with built-in GFS retention (`hourly`, `daily`, `weekly`, `monthly`)
+  and no external backup services.
+- **Safety guards.** Empty or shrunken volumes are rejected and forgotten so `latest` remains the last complete
+  snapshot. Restores validate inputs before stopping workloads, wait for active backups/verifies to finish, pause
+  targeting HPAs, and roll back workload scaling if deleted mid-flight.
 
 ## Quickstart
 
-You need Kubernetes 1.29+, an NFS export your nodes can write to as root (`no_root_squash`, because backups
-preserve ownership) and an NFS client on the nodes.
+Requirements: Kubernetes 1.29+, an NFS export writable by nodes as root (`no_root_squash` to preserve ownership)
+or an SMB share via `csi-driver-smb`, and an NFS client on nodes.
 
 ```sh
 helm repo add heirloom https://willuhmjs.github.io/heirloom
@@ -70,7 +64,7 @@ helm install heirloom heirloom/heirloom -n heirloom-system --create-namespace \
   --set store.nfs.path=/volume1/k8s-backup
 ```
 
-Then put a `BackupPolicy` next to each thing you want protected:
+Create a `BackupPolicy` in each application namespace:
 
 ```yaml
 apiVersion: heirloom.io/v1
@@ -78,14 +72,14 @@ kind: BackupPolicy
 metadata: {name: gitea-db, namespace: gitea}
 spec:
   storeRef: default
-  schedule: "0 * * * *"                  # hourly
+  schedule: "0 * * * *"
   source:
     type: postgres
     postgres:
-      image: postgres:16                 # pg_dump always matches your server
+      image: postgres:16
       host: postgres.gitea.svc
       passwordSecretRef: {name: postgres, key: password}
-  verify:                                # prove it restores
+  verify:
     schedule: "0 4 * * 0"
     database: gitea
     sql: ["select count(*) > 100 from repository"]
@@ -102,17 +96,20 @@ spec:
 ```
 
 ```console
-$ kubectl get backuppolicies -A          # example output
+$ kubectl get backuppolicies -A
 NAMESPACE   NAME         TYPE       SCHEDULE    LAST   SNAPSHOTS   VERIFIED   HEALTHY
 gitea       gitea-db     postgres   0 * * * *   4m     26          true       True
 gitea       gitea-data   files      0 3 * * *   9h     14          true       True
 ```
 
-Want a backup *now*? Set `spec.trigger.manual: "now-1"` and it runs once. More in [`examples/`](examples).
+Trigger an on-demand backup by changing `spec.trigger.manual` (for example `"now-1"`). Additional manifests are in
+[`examples/`](examples).
 
-Sources: **files** (`restic backup` from the volume root, subPath and excludes honored), **sqlite** (online backup
-plus an integrity check), **postgres** (`pg_dump` per database plus `pg_dumpall` globals) and **command** (any
-dump command `exec`'d in your app's pod — MySQL, MongoDB, Redis — with optional pre/post quiesce hooks).
+Supported sources:
+- **files**: `restic backup` from the volume root (supports `subPath` and `exclude`).
+- **sqlite**: online backup API plus `integrity_check`.
+- **postgres**: `pg_dump` per database plus `pg_dumpall` globals.
+- **command**: `exec` a dump command inside the application pod and store gzipped stdout with optional quiesce hooks.
 
 ## Restore
 
@@ -124,37 +121,32 @@ spec:
   policyRef: gitea-db
   from: latest                           # or a restic snapshot hex id, e.g. 4a1c9f2e
   databases: [gitea]
-  scaleDown: [{kind: Deployment, name: gitea}]   # stopped first, started again afterwards
+  scaleDown: [{kind: Deployment, name: gitea}]
 ```
 
 ```console
-$ kubectl get restores -n gitea          # example output
+$ kubectl get restores -n gitea
 NAME             POLICY     FROM       PHASE       MESSAGE
 gitea-db-oops    gitea-db   4a1c9f2e   Succeeded
 ```
 
-Before it touches anything it checks `from`, paths, database names and that the PVCs exist, and fails with a
-message while your app is still running. Restores of one policy queue. If your workload will not stop, it gives
-up and starts it again. Delete the `Restore` mid-flight and your workloads come back. Flux is told not to fight
-it. Restores write straight back onto the volume (subPath-aware) via restic's `--include`; a files restore can be
-one directory (`paths:`), or into a different PVC (`targetPVC:`). `delete:` maps to `restic restore --delete` and
-carries the backup's exclude patterns so excluded files are never removed — `delete` together with `paths` is
-rejected, because restic cannot mix include and exclude.
+Before scaling anything down, the controller validates `from`, `paths`, `databases`, and target PVCs. Restores for
+the same policy queue sequentially, pause Flux reconciliation on `scaleDown` workloads, quiesce targeting HPAs, and
+restore workloads if the `Restore` is deleted mid-flight. File restores support `paths`, `targetPVC`, and `delete`
+(carrying the policy's `exclude` patterns; `delete` + `paths` is rejected).
 
-**Getting at the store by hand.** The store is not browsable: snapshots live inside restic's pack format, so there
-are no timestamp folders to open in Finder and nothing to `cp -a`. This is the price of dedup — you trade folders
-you can eyeball for history that costs a fraction of the disk. For day-to-day recovery you create a `Restore` CR.
-To pull data manually, use the restic binary that ships in the mover image:
+**Manual recovery.** Snapshots are stored in restic's pack format rather than browsable timestamp folders. You can
+recover directly using any `restic` binary (one is bundled in the heirloom image):
 
 ```sh
 restic -r /mnt/nas/gitea/gitea-data/restic --insecure-no-password restore latest --target ./recovered
-# also: snapshots, ls, and dump to read a single file
+# also: snapshots, ls, dump
 ```
 
-Step-by-step procedures for a file, a directory, a SQLite database, a Postgres database, a whole PVC and a whole
-cluster rebuild are in [`docs/RESTORE-RUNBOOKS.md`](docs/RESTORE-RUNBOOKS.md).
+For encrypted stores, set `RESTIC_PASSWORD` to the policy's derived key instead of passing `--insecure-no-password`.
+Step-by-step recovery procedures are in [`docs/RESTORE-RUNBOOKS.md`](docs/RESTORE-RUNBOOKS.md).
 
-## How it works
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -166,110 +158,75 @@ flowchart LR
     V[(PVC)] --> J
     D[(Postgres)] --> J
   end
-  J -- "restic repo, NFS" --> N[("NAS<br/><namespace>/<policy>/restic/")]
+  J -- "restic repo, NFS/SMB" --> N[("NAS<br/><namespace>/<policy>/restic/")]
 ```
 
-- The controller schedules runs itself and creates one Job per due run. Each mover pod mounts *only its own
-  `<namespace>/<policy>` folder* of the export, its PVC, and a `/scratch` volume for restic's cache and staging.
-  Nothing else is visible to it.
-- A run commits into the policy's restic repository: files are added with `restic backup` from the volume root, and
-  sqlite copies and postgres dumps are staged in a transient `.staging/` folder then committed. Retention runs
-  `restic forget --keep-hourly/.../weekly/monthly --prune`, and the policy's `Healthy` message reports snapshots
-  kept and pruned and the bytes actually **added** after dedup.
-- `verify` runs `restic check` plus a rotating read of pack data (`--read-data-subset=N/10`, so the whole
-  repository is read within ten weeks), then per source: files are restored and checksum-compared against
-  `restic dump`; every sqlite database gets `PRAGMA integrity_check`; postgres dumps are loaded into a throwaway
-  Postgres on scratch and your `verify.sql` assertions run against them.
-- Status flows back through the pod's termination message: `kubectl get bp` shows the last snapshot (restic's
-  short hex id), the bytes it added, the next run, whether it verified, and a `Healthy` condition that also turns
-  false when a backup is *overdue*, which is what an unreachable NAS looks like.
-- Kubernetes Events and Prometheus metrics (`heirloom_policy_healthy`, last success, snapshot size, last verify)
-  are there for alerting.
-- The runner image ships restic 0.18.1, built from the pinned tag with `CGO_ENABLED=0` so the same static
-  binary also runs inside the postgres mover image, and the Dockerfile fails the build if
-  restic cannot init a repository, so the pinned feature set is enforced at build time. For sqlite and postgres
-  verify and restore, `/scratch` must be big enough to hold the restored payloads — set
-  `pod.scratchStorageClassName` for large databases.
+- **Controller scheduling:** The manager creates one Job per due slot (supporting `timeZone` and per-policy `jitter`),
+  prevents overlapping backup/verify/restore runs on the same repository, and prunes finished Jobs.
+- **Tenant isolation:** Each mover pod mounts only its `<namespace>/<policy>` directory (`subPath`), its source PVC,
+  and `/scratch` for restic's cache and staging. The manager never mounts the store.
+- **Status and observability:** Results travel via `/dev/termination-log`. The controller exposes `Ready` and `Healthy`
+  conditions (including `Stale` for overdue backups), Kubernetes Events, and authenticated TLS Prometheus metrics
+  (`:8443/metrics`).
+- **Bundled restic:** The container image builds `restic` 0.20.0 statically (`CGO_ENABLED=0`) and probes it during the
+  image build so the same binary runs inside both the heirloom image and user-chosen Postgres mover images. For
+  large SQLite or Postgres restores/verifies, configure `pod.scratchStorageClassName`.
 
-The longer version, with every behaviour and its limits, is in [`docs/REFERENCE.md`](docs/REFERENCE.md).
+Full operational details are in [`docs/REFERENCE.md`](docs/REFERENCE.md).
 
-## Upgrading from an earlier build
-
-Policies keep working and keep their schedules; the next backup simply creates the policy's restic repository. The
-old plain hardlinked snapshot folders are left untouched but are no longer read or written, so you can delete them
-once you no longer need them. Backups are restic now, always — there is no toggle.
-
-## Compared to other tools
+## Comparison
 
 | | heirloom | VolSync | k8up | Velero |
 |---|---|---|---|---|
-| Backup format | restic repository on NFS (local backend) | restic or rclone repository | restic repository | Kopia/restic repository |
-| Needs an object store or server | no, an NFS share | restic/S3 or similar | S3 or similar | yes, S3-compatible |
-| Readable without the tool | no — needs the restic binary | no | no | no |
-| Database-consistent dumps | built in (Postgres, SQLite) + any `exec`'d dump command | bring your own hook | pre-backup command | hooks |
-| Built-in restore testing | yes (`verify`) | no | no | no |
-| Backs up Kubernetes objects | no, use GitOps | no | no | yes, its main job |
-| Encryption | none, by design | yes | yes | yes |
-| Maturity | **v1.0, but new** | mature | mature | very mature |
+| Backup format | restic repository on NFS/SMB (local backend) | restic or rclone repository | restic repository | Kopia/restic repository |
+| Required backend | NFS export or SMB share | restic/S3 or similar | S3 or similar | S3-compatible object store |
+| Database-consistent dumps | built in (Postgres, SQLite) + `command` `exec` | bring your own hook | pre-backup command | hooks |
+| Automated restore testing | built in (`verify`) | no | no | no |
+| Backs up Kubernetes objects | no (use GitOps) | no | no | yes |
+| Encryption | optional (`spec.encryption`) | yes | yes | yes |
 
-Velero is the right answer when you must move whole clusters and namespaces around. VolSync and k8up are the right
-answer when you want encrypted, off-site repositories in object storage. heirloom is for when you want
-deduplicated restic repositories on a box you own, with no service to run.
+Velero fits full-cluster and namespace object migration. VolSync and k8up fit encrypted offsite replication to object
+storage. heirloom is built for self-hosted NFS/SMB storage with deduplicated history and automated restore checks.
 
-## Status: 1.0, and honest about it
+## Status
 
-The API is `v1` and follows semver: fields are added in minor releases, never removed or redefined outside a
-major one. What exists today:
+The API is `heirloom.io/v1` and follows semver. Test coverage includes:
+- Unit tests for retention, runner operations, and controller state machines (`go test ./...`).
+- End-to-end tests in [`scripts/e2e.sh`](scripts/e2e.sh) against a real `kind` cluster and NFS server covering
+  backups, deduplication, retention, verify, restores, safety guards, and authenticated metrics.
 
-- A scripted end-to-end test ([`scripts/e2e.sh`](scripts/e2e.sh)) that builds a kind cluster and a real NFS
-  server, installs the chart and checks backups, retention, verify, restores, the restore safety nets and
-  authenticated metrics. It needs Docker, kind, kubectl and Helm.
-- Unit tests for the retention logic, the runner and the controllers.
-- Two independent reviews (functionality and security) whose findings were fixed or documented.
-
-What is **not** proven yet: real Synology hardware, large volumes, long-running soak tests, Postgres versions other
-than 16. Use it alongside, not instead of, your existing backups until you have run your own restore drill.
-Known limits are listed in [`docs/REFERENCE.md`](docs/REFERENCE.md#limitations); the security model is in
+Known limits are documented in [`docs/REFERENCE.md`](docs/REFERENCE.md#limitations) and the security model in
 [`SECURITY.md`](SECURITY.md).
 
 ## FAQ
 
-**Why NFS?** It is the one protocol that nearly every NAS speaks and that restic can write to directly as a local
-backend, with ownership and symlinks intact. Object stores have neither.
+**Why NFS or SMB?** NFS is supported by nearly every NAS and works directly with restic's local backend while
+preserving ownership and symlinks. SMB via `csi-driver-smb` works as well since restic repositories do not depend on
+POSIX ownership or symlinks on the share itself.
 
-**Can I use SMB instead?** Yes: set `spec.smb` on the `BackupStore` (or `store.smb.*` in the chart). It is mounted
-through [csi-driver-smb](https://github.com/kubernetes-csi/csi-driver-smb), which you install first. A restic
-repository does not need ownership or symlinks on the share, so SMB works. See
-[`docs/REFERENCE.md`](docs/REFERENCE.md#smb-instead-of-nfs) and [`examples/store-smb.yaml`](examples/store-smb.yaml).
+**Why are repositories unencrypted by default?** Losing the encryption key makes backups unrecoverable, and many
+homelab NAS setups already rely on export ACLs and disk-level NAS encryption. When cluster-side encryption is needed,
+enable `spec.encryption` on the `BackupStore`.
 
-**Why not encrypt?** No password to lose on the worst day, and no key to misplace when you need the data most. The
-tradeoff: whoever can read the share can read your data, so lock the export down to your nodes. If you need
-encryption at rest, encrypt the volume on the NAS.
+**What happens if the operator is down?** In-flight Jobs complete, scheduled runs pause until the manager returns (a
+missed slot runs once), and `Healthy` transitions to `False/Stale` if overdue. Existing snapshots remain intact and
+restorable with `restic`.
 
-**What if the operator is down?** Scheduled runs pause until it is back (it then runs a missed slot once), and the
-policy turns `Healthy=False/Stale` if too long passes. Your existing snapshots are untouched and restorable by hand
-with the restic binary.
+**Does it back up Deployments, Secrets, and CRDs?** No. Manage manifests in Git (Flux, Argo CD) and use heirloom for
+persistent data.
 
-**Does it back up my Deployments, Secrets and CRDs?** No. Keep those in git (Flux, Argo CD) and back up the
-*data* here.
-
-**MySQL, MongoDB, ...?** Yes. The `command` source `exec`'s your dump tool (`mysqldump`, `mongodump`,
-`redis-cli`) in the app's own pod and stores its output; a restore writes the dumps onto a PVC for the app's
-import tool to load. It is not as integrated as the Postgres path (no dump-into-a-scratch-server verify), but
-the data is backed up and restorable.
-
-## Ideas, not promises
-
-A second copy to another
-share. Pull requests and issues are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).
+**What about MySQL, MongoDB, or Redis?** Use the `command` source to `exec` your database's dump tool inside its
+running pod (`mysqldump`, `mongodump`, `redis-cli`) with optional pre/post quiesce commands.
 
 ## Development
 
 ```sh
 make build test lint          # build, unit tests, vet
 make manifests                # regenerate CRDs after changing api/
-scripts/e2e.sh                # the full end-to-end test (Docker, kind, kubectl, Helm)
+scripts/e2e.sh                # full end-to-end test (Docker, kind, kubectl, Helm)
 ```
+
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
