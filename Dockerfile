@@ -15,7 +15,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags 
 # these binaries copied in via `heirloom install` — it has to be a static binary to run there.
 RUN cd /tmp && GOPATH=/restic GOOS=$TARGETOS GOARCH=$TARGETARCH CGO_ENABLED=0 go install github.com/restic/restic/cmd/restic@v0.20.0 && test -f /restic/bin/restic || mv /restic/bin/${TARGETOS}_${TARGETARCH}/restic /restic/bin/restic
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # sqlite is what the sqlite movers shell out to; restic stores every backup as a repository and is copied
 # in from the build stage. No ssh: data only travels over NFS mounts.
 RUN apk add --no-cache sqlite ca-certificates
